@@ -1,6 +1,9 @@
+
 from datetime import date
 from decimal import Decimal, InvalidOperation
+
 from django.db import connection, transaction
+
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
@@ -8,7 +11,10 @@ from rest_framework import status
 
 class OrderListCreateAPIView(APIView):
 
+    # ==========================================
     # CREATE ORDER
+    # ==========================================
+
     def post(self, request):
 
         customer_id = request.data.get("customer_id")
@@ -34,13 +40,19 @@ class OrderListCreateAPIView(APIView):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
+        if not amount.is_finite():
+            return Response(
+                {"error": "Amount must be a finite number"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
         if order_status not in ["pending", "completed", "cancelled"]:
             return Response(
                 {"error": "Invalid order status"},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-        # Insert into parent table
+        # Insert into partitioned parent table
         with transaction.atomic():
 
             with connection.cursor() as cursor:
@@ -83,34 +95,95 @@ class OrderListCreateAPIView(APIView):
             status=status.HTTP_201_CREATED
         )
 
-    # GET ORDERS BY DATE RANGE
+    # ==========================================
+    # GET ORDERS WITH PAGINATION
+    # ==========================================
+
     def get(self, request):
 
         start_date = request.query_params.get("start_date")
         end_date = request.query_params.get("end_date")
 
-        try:
-            start_date = date.fromisoformat(start_date)
-            end_date = date.fromisoformat(end_date)
+        page = request.query_params.get("page", "1")
+        page_size = request.query_params.get("page_size", "1000")
 
-        except (TypeError, ValueError):
+        # Pagination validation
+        try:
+            page = int(page)
+            page_size = int(page_size)
+
+            if page < 1 or page_size < 1 or page_size > 5000:
+                raise ValueError
+
+        except (ValueError, TypeError):
             return Response(
                 {
-                    "error": "Provide valid start_date and end_date"
+                    "error": "Invalid pagination parameters",
+                    "message": "Page must be positive and page_size must be between 1 and 5000"
                 },
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-        if start_date >= end_date:
-            return Response(
-                {"error": "start_date must be before end_date"},
-                status=status.HTTP_400_BAD_REQUEST
-            )
+        # Optional date validation
+        conditions = []
+        params = []
+
+        if start_date or end_date:
+
+            if not start_date or not end_date:
+                return Response(
+                    {"error": "Provide both start_date and end_date"},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            try:
+                start_date = date.fromisoformat(start_date)
+                end_date = date.fromisoformat(end_date)
+
+            except (TypeError, ValueError):
+                return Response(
+                    {"error": "Invalid date format. Use YYYY-MM-DD"},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            if start_date >= end_date:
+                return Response(
+                    {"error": "start_date must be before end_date"},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            conditions.append("order_date >= %s")
+            params.append(start_date)
+
+            conditions.append("order_date < %s")
+            params.append(end_date)
+
+        # Build WHERE clause
+        where_clause = ""
+
+        if conditions:
+            where_clause = "WHERE " + " AND ".join(conditions)
+
+        # Calculate pagination offset
+        offset = (page - 1) * page_size
 
         with connection.cursor() as cursor:
 
+            # Total matching records
             cursor.execute(
-                """
+                f"""
+                SELECT COUNT(*)
+                FROM orders
+                {where_clause}
+                """,
+                params
+            )
+
+            total_records = cursor.fetchone()[0]
+
+            # Fetch paginated records
+            cursor.execute(
+                f"""
                 SELECT
                     id,
                     customer_id,
@@ -120,18 +193,18 @@ class OrderListCreateAPIView(APIView):
 
                 FROM orders
 
-                WHERE order_date >= %s
-                AND order_date < %s
+                {where_clause}
 
-                ORDER BY order_date DESC
+                ORDER BY order_date DESC, id DESC
 
-                LIMIT 100
+                LIMIT %s OFFSET %s
                 """,
-                [start_date, end_date]
+                params + [page_size, offset]
             )
 
             rows = cursor.fetchall()
 
+        # Convert database records into JSON
         orders = [
             {
                 "id": row[0],
@@ -143,11 +216,39 @@ class OrderListCreateAPIView(APIView):
             for row in rows
         ]
 
-        return Response({
-            "total_returned": len(orders),
-            "orders": orders
-        })
+        total_pages = (
+            (total_records + page_size - 1) // page_size
+        )
 
+        return Response(
+            {
+                "total_records": total_records,
+                "total_returned": len(orders),
+                "page": page,
+                "page_size": page_size,
+                "total_pages": total_pages,
+
+                "next_page": (
+                    page + 1
+                    if page < total_pages
+                    else None
+                ),
+
+                "previous_page": (
+                    page - 1
+                    if page > 1 and total_pages > 0
+                    else None
+                ),
+
+                "orders": orders
+            },
+            status=status.HTTP_200_OK
+        )
+
+
+# ==========================================
+# QUERY EXECUTION PLAN
+# ==========================================
 
 class OrderExplainAPIView(APIView):
 
@@ -189,8 +290,14 @@ class OrderExplainAPIView(APIView):
                 [start_date, end_date]
             )
 
-            plan = [row[0] for row in cursor.fetchall()]
+            plan = [
+                row[0]
+                for row in cursor.fetchall()
+            ]
 
-        return Response({
-            "query_plan": plan
-        })
+        return Response(
+            {
+                "query_plan": plan
+            },
+            status=status.HTTP_200_OK
+        )
